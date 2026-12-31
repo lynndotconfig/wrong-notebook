@@ -175,8 +175,11 @@ jobs:
             echo "TCR_REGISTRY 只填控制台给出的仓库域名，不要加 https:// 或路径。" >&2
             exit 1
           fi
-          if [[ "$TCR_IMAGE" != "$TCR_REGISTRY/"* || "$TCR_IMAGE" == *:* ]]; then
-            echo "TCR_IMAGE 填不带标签的完整镜像路径，例如 <仓库域名>/<命名空间>/wrong-notebook。" >&2
+          if [[ "$TCR_IMAGE" != "$TCR_REGISTRY/"* ]]; then
+            TCR_IMAGE="${TCR_REGISTRY}/${TCR_IMAGE#/}"
+          fi
+          if [[ "$TCR_IMAGE" == *:* ]]; then
+            echo "TCR_IMAGE 不要填写镜像标签，只填命名空间/仓库名。" >&2
             exit 1
           fi
 
@@ -217,6 +220,21 @@ jobs:
             echo "服务器 SSH 配置缺失。请在 production 环境设置 SERVER_HOST、SERVER_USER、SERVER_PORT 和 SSH_PRIVATE_KEY。" >&2
             exit 1
           fi
+          if [[ -z "$TCR_REGISTRY" || -z "$TCR_IMAGE" || -z "$TCR_USERNAME" || -z "$TCR_PASSWORD" ]]; then
+            echo "TCR 配置缺失。请在 production 环境设置 TCR_REGISTRY、TCR_IMAGE、TCR_USERNAME 和 TCR_PASSWORD。" >&2
+            exit 1
+          fi
+          if [[ "$TCR_REGISTRY" == *://* || "$TCR_REGISTRY" == */* ]]; then
+            echo "TCR_REGISTRY 只填控制台给出的仓库域名，不要加 https:// 或路径。" >&2
+            exit 1
+          fi
+          if [[ "$TCR_IMAGE" != "$TCR_REGISTRY/"* ]]; then
+            TCR_IMAGE="${TCR_REGISTRY}/${TCR_IMAGE#/}"
+          fi
+          if [[ "$TCR_IMAGE" == *:* ]]; then
+            echo "TCR_IMAGE 不要填写镜像标签，只填命名空间/仓库名。" >&2
+            exit 1
+          fi
           if [[ ! "$SERVER_PORT" =~ ^[0-9]+$ ]]; then
             echo "SERVER_PORT 必须是数字。" >&2
             exit 1
@@ -247,10 +265,6 @@ jobs:
           COMPOSE_FILE="$APP_DIR/docker-compose.yml"
           if [[ ! -f "$ENV_FILE" || ! -f "$COMPOSE_FILE" ]]; then
             echo "服务器初始化文件不存在，请确认初始化脚本已成功完成。" >&2
-            exit 1
-          fi
-          if [[ "$TCR_IMAGE" != "$TCR_REGISTRY/"* || "$TCR_IMAGE" == *:* ]]; then
-            echo "TCR_IMAGE 必须是以 TCR_REGISTRY 开头且不带标签的镜像路径。" >&2
             exit 1
           fi
           if [[ ! "$TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
