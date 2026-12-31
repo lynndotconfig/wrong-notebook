@@ -188,6 +188,7 @@ jobs:
           auth_file="$(mktemp)"
           trap 'rm -f "$auth_file"' EXIT
           chmod 0600 "$auth_file"
+          printf '{}\n' > "$auth_file"
           printf '%s' "$GHCR_PASSWORD" | skopeo login \
             --authfile "$auth_file" \
             --username "$GITHUB_ACTOR" \
