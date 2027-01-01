@@ -1,10 +1,13 @@
 name: Manual Docker Build & Publish
 
 on:
+  push:
+    branches:
+      - main
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Docker image tag (default: latest)'
+        description: '镜像标签；自动发布时使用提交号标签'
         required: false
         default: 'latest'
 
@@ -92,6 +95,9 @@ jobs:
     runs-on: ubuntu-24.04
     needs: build-and-push-arch
     if: github.server_url == 'https://github.com'
+    outputs:
+      image: ${{ steps.repo.outputs.image }}
+      image_tag: ${{ steps.tags.outputs.image_tag }}
     permissions:
       contents: read
       packages: write
@@ -126,16 +132,43 @@ jobs:
           echo "image=${image}" >> "$GITHUB_OUTPUT"
           echo "legacy_image=${legacy_image}" >> "$GITHUB_OUTPUT"
 
+      - name: Resolve image tag
+        id: tags
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$REQUESTED_TAG" ]]; then
+            image_tag="$REQUESTED_TAG"
+            publish_latest=false
+          else
+            image_tag="sha-${GITHUB_SHA:0:12}"
+            publish_latest=true
+          fi
+          if [[ ! "$image_tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "镜像标签格式不正确。" >&2
+            exit 1
+          fi
+          echo "image_tag=$image_tag" >> "$GITHUB_OUTPUT"
+          echo "publish_latest=$publish_latest" >> "$GITHUB_OUTPUT"
+
       - name: Create multi-arch manifest list and push
         working-directory: /tmp/digests
         env:
           IMAGE: ${{ steps.repo.outputs.image }}
           LEGACY_IMAGE: ${{ steps.repo.outputs.legacy_image }}
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ steps.tags.outputs.image_tag }}
+          PUBLISH_LATEST: ${{ steps.tags.outputs.publish_latest }}
         run: |
           tag_args=(-t "${IMAGE}:${TAG}")
+          if [[ "$PUBLISH_LATEST" == "true" && "$TAG" != "latest" ]]; then
+            tag_args+=(-t "${IMAGE}:latest")
+          fi
           if [[ -n "$LEGACY_IMAGE" ]]; then
             tag_args+=(-t "${LEGACY_IMAGE}:${TAG}")
+            if [[ "$PUBLISH_LATEST" == "true" && "$TAG" != "latest" ]]; then
+              tag_args+=(-t "${LEGACY_IMAGE}:latest")
+            fi
           fi
           sources=()
           for digest in *; do
@@ -147,9 +180,140 @@ jobs:
         env:
           IMAGE: ${{ steps.repo.outputs.image }}
           LEGACY_IMAGE: ${{ steps.repo.outputs.legacy_image }}
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ steps.tags.outputs.image_tag }}
         run: |
           docker buildx imagetools inspect "${IMAGE}:${TAG}"
           if [[ -n "$LEGACY_IMAGE" ]]; then
             docker buildx imagetools inspect "${LEGACY_IMAGE}:${TAG}"
           fi
+
+  deploy:
+    name: Deploy to Tencent Cloud
+    runs-on: ubuntu-24.04
+    needs: build-and-push
+    if: github.server_url == 'https://github.com'
+    environment: production
+    permissions:
+      contents: read
+
+    steps:
+      - name: Deploy image to Tencent Cloud server
+        shell: bash
+        env:
+          SERVER_HOST: ${{ vars.SERVER_HOST }}
+          SERVER_USER: ${{ vars.SERVER_USER }}
+          SERVER_PORT: ${{ vars.SERVER_PORT }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_HOST_KEY_FINGERPRINT: ${{ vars.SSH_HOST_KEY_FINGERPRINT_PIN }}
+          IMAGE_NAME: ${{ needs.build-and-push.outputs.image }}
+          IMAGE_TAG: ${{ needs.build-and-push.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          SERVER_PORT="${SERVER_PORT:-22}"
+          if [[ -z "$SERVER_HOST" || -z "$SERVER_USER" || -z "$SSH_PRIVATE_KEY" ]]; then
+            echo "服务器 SSH 配置缺失。请检查 production 环境中的 SERVER_HOST、SERVER_USER、SERVER_PORT 和 SSH_PRIVATE_KEY。" >&2
+            exit 1
+          fi
+          if [[ -z "$SSH_HOST_KEY_FINGERPRINT" ]]; then
+            echo "production 环境缺少 SSH_HOST_KEY_FINGERPRINT_PIN。" >&2
+            exit 1
+          fi
+          if [[ ! "$SERVER_PORT" =~ ^[0-9]+$ ]]; then
+            echo "SERVER_PORT 必须是数字。" >&2
+            exit 1
+          fi
+          if [[ ! "$IMAGE_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "镜像标签格式不正确。" >&2
+            exit 1
+          fi
+          if [[ ! "$IMAGE_NAME" =~ ^ghcr\.io/[a-z0-9_.-]+/[a-z0-9_.-]+$ ]]; then
+            echo "GHCR 镜像名称格式不正确。" >&2
+            exit 1
+          fi
+
+          install -m 0700 -d "$HOME/.ssh"
+          key_file="$(mktemp)"
+          host_key_file="$(mktemp)"
+          cleanup() { rm -f "$key_file" "$host_key_file"; }
+          trap cleanup EXIT
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$key_file"
+          chmod 0600 "$key_file"
+
+          ssh-keyscan -p "$SERVER_PORT" -t ed25519 "$SERVER_HOST" 2>/dev/null > "$host_key_file"
+          actual_fingerprint="$(ssh-keygen -lf "$host_key_file" | awk 'NR == 1 { print $2 }')"
+          if [[ "$actual_fingerprint" != "$SSH_HOST_KEY_FINGERPRINT" ]]; then
+            echo "服务器 SSH 主机指纹不匹配，已停止部署。" >&2
+            exit 1
+          fi
+          install -m 0600 "$host_key_file" "$HOME/.ssh/known_hosts"
+
+          ssh -i "$key_file" -p "$SERVER_PORT" \
+            -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$HOME/.ssh/known_hosts" -T \
+            "$SERVER_USER@$SERVER_HOST" "bash -s -- '$IMAGE_NAME' '$IMAGE_TAG'" <<'REMOTE_SCRIPT'
+          set -euo pipefail
+          IMAGE_NAME="$1"
+          IMAGE_TAG="$2"
+          APP_DIR=/opt/wrong-notebook
+          ENV_FILE="$APP_DIR/.env"
+          COMPOSE_FILE="$APP_DIR/docker-compose.yml"
+          if [[ ! -f "$ENV_FILE" || ! -f "$COMPOSE_FILE" ]]; then
+            echo "服务器初始化文件不存在，请确认一次性初始化已完成。" >&2
+            exit 1
+          fi
+
+          get_env_value() {
+            local key="$1"
+            awk -v key="$key" 'index($0, key "=") == 1 { print substr($0, length(key) + 2); exit }' "$ENV_FILE"
+          }
+
+          update_env_value() {
+            local key="$1" value="$2" tmp
+            tmp="$(mktemp "$APP_DIR/.env.XXXXXX")"
+            awk -v key="$key" -v value="$value" '
+              BEGIN { written = 0 }
+              index($0, key "=") == 1 {
+                if (!written) print key "=" value
+                written = 1
+                next
+              }
+              { print }
+              END { if (!written) print key "=" value }
+            ' "$ENV_FILE" > "$tmp"
+            chmod 0600 "$tmp"
+            mv "$tmp" "$ENV_FILE"
+          }
+
+          previous_image="$(get_env_value IMAGE_NAME)"
+          previous_tag="$(get_env_value IMAGE_TAG)"
+          rollback() {
+            status=$?
+            trap - ERR
+            if [[ -n "$previous_image" && -n "$previous_tag" ]]; then
+              echo "部署检查失败，恢复到上一个镜像。"
+              update_env_value IMAGE_NAME "$previous_image"
+              update_env_value IMAGE_TAG "$previous_tag"
+              docker compose --project-directory "$APP_DIR" --env-file "$ENV_FILE" \
+                -f "$COMPOSE_FILE" up -d || true
+            fi
+            exit "$status"
+          }
+          trap rollback ERR
+
+          update_env_value IMAGE_NAME "$IMAGE_NAME"
+          update_env_value IMAGE_TAG "$IMAGE_TAG"
+          docker compose --project-directory "$APP_DIR" --env-file "$ENV_FILE" \
+            -f "$COMPOSE_FILE" pull
+          docker compose --project-directory "$APP_DIR" --env-file "$ENV_FILE" \
+            -f "$COMPOSE_FILE" up -d
+          for _ in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:3000/api/health >/dev/null; then
+              trap - ERR
+              echo "部署成功：${IMAGE_NAME}:${IMAGE_TAG}"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "应用未在 120 秒内通过健康检查。" >&2
+          false
+          REMOTE_SCRIPT
